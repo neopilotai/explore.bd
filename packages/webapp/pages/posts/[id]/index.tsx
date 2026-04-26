@@ -1,0 +1,397 @@
+import type { ComponentType, CSSProperties, ReactElement } from 'react';
+import React, { useCallback, useState } from 'react';
+import { useRouter } from 'next/router';
+import dynamic from 'next/dynamic';
+import type {
+  GetStaticPathsResult,
+  GetStaticPropsContext,
+  GetStaticPropsResult,
+} from 'next';
+import type { ParsedUrlQuery } from 'querystring';
+import type { Post, PostData } from '@dailydotdev/shared/src/graphql/posts';
+import {
+  POST_BY_ID_STATIC_FIELDS_QUERY,
+  PostType,
+} from '@dailydotdev/shared/src/graphql/posts';
+import type {
+  Comment,
+  TopCommentsData,
+} from '@dailydotdev/shared/src/graphql/comments';
+import { TOP_COMMENTS_QUERY } from '@dailydotdev/shared/src/graphql/comments';
+import type { NextSeoProps } from 'next-seo/lib/types';
+import Head from 'next/head';
+import type { ClientError } from 'graphql-request';
+import { SCROLL_OFFSET } from '@dailydotdev/shared/src/components/post/PostContent';
+import type { PostContentProps } from '@dailydotdev/shared/src/components/post/common';
+import { useScrollTopOffset } from '@dailydotdev/shared/src/hooks/useScrollTopOffset';
+import { LogEvent, Origin, TargetType } from '@dailydotdev/shared/src/lib/log';
+import {
+  usePostById,
+  useJoinReferral,
+  useViewSize,
+  ViewSize,
+  useEventListener,
+} from '@dailydotdev/shared/src/hooks';
+import { usePrivateSourceJoin } from '@dailydotdev/shared/src/hooks/source/usePrivateSourceJoin';
+import { ApiError, gqlClient } from '@dailydotdev/shared/src/graphql/common';
+import PostLoadingSkeleton from '@dailydotdev/shared/src/components/post/PostLoadingSkeleton';
+import classNames from 'classnames';
+import { useOnboardingActions } from '@dailydotdev/shared/src/hooks/auth/useOnboardingActions';
+import { webappUrl } from '@dailydotdev/shared/src/lib/constants';
+import { useFeatureTheme } from '@dailydotdev/shared/src/hooks/utils/useFeatureTheme';
+import { useConditionalFeature } from '@dailydotdev/shared/src/hooks/useConditionalFeature';
+import { featurePostSignupWidget } from '@dailydotdev/shared/src/lib/featureManagement';
+import CustomAuthBanner from '@dailydotdev/shared/src/components/auth/CustomAuthBanner';
+import { isSourceUserSource } from '@dailydotdev/shared/src/graphql/sources';
+import { usePostReferrerContext } from '@dailydotdev/shared/src/contexts/PostReferrerContext';
+import { ActivePostContextProvider } from '@dailydotdev/shared/src/contexts/ActivePostContext';
+import { LogExtraContextProvider } from '@dailydotdev/shared/src/contexts/LogExtraContext';
+import { useLogContext } from '@dailydotdev/shared/src/contexts/LogContext';
+import useDebounceFn from '@dailydotdev/shared/src/hooks/useDebounceFn';
+import { getPageSeoTitles } from '../../../components/layouts/utils';
+import { getLayout } from '../../../components/layouts/MainLayout';
+import FooterNavBarLayout from '../../../components/layouts/FooterNavBarLayout';
+import {
+  getSeoDescription,
+  PostSEOSchema,
+} from '../../../components/PostSEOSchema';
+import type { DynamicSeoProps } from '../../../components/common';
+import useSharedByToast from '../../../hooks/useSharedByToast';
+
+const Unauthorized = dynamic(
+  () =>
+    import(
+      /* webpackChunkName: "unauthorized" */ '@dailydotdev/shared/src/components/errors/Unauthorized'
+    ),
+);
+const Custom404 = dynamic(
+  () => import(/* webpackChunkName: "404" */ '../../404'),
+);
+
+const PostContent = dynamic(() =>
+  import(
+    /* webpackChunkName: "lazyPostContent" */ '@dailydotdev/shared/src/components/post/PostContent'
+  ).then((module) => module.PostContent),
+);
+
+const SquadPostContent = dynamic(() =>
+  import(
+    /* webpackChunkName: "lazySquadPostContent" */ '@dailydotdev/shared/src/components/post/SquadPostContent'
+  ).then((module) => module.SquadPostContent),
+);
+
+const CollectionPostContent = dynamic(() =>
+  import(
+    /* webpackChunkName: "lazyCollectionPostContent" */ '@dailydotdev/shared/src/components/post/collection'
+  ).then((module) => module.CollectionPostContent),
+);
+
+const PostAuthBanner = dynamic(() =>
+  import(
+    /* webpackChunkName: "postAuthBanner" */ '@dailydotdev/shared/src/components/auth/PostAuthBanner'
+  ).then((module) => module.PostAuthBanner),
+);
+
+const BriefPostContent = dynamic(() =>
+  import(
+    /* webpackChunkName: "lazyBriefPostContent" */ '@dailydotdev/shared/src/components/post/brief/BriefPostContent'
+  ).then((module) => module.BriefPostContent),
+);
+
+const PollPostContent = dynamic(() =>
+  import(
+    /* webpackChunkName: "lazyPollPostContent" */ '@dailydotdev/shared/src/components/post/poll/PollPostContent'
+  ).then((module) => module.PollPostContent),
+);
+
+const SocialTwitterPostContent = dynamic(() =>
+  import(
+    /* webpackChunkName: "lazySocialTwitterPostContent" */ '@dailydotdev/shared/src/components/post/SocialTwitterPostContent'
+  ).then((module) => module.SocialTwitterPostContent),
+);
+
+const DigestPostContent = dynamic(() =>
+  import(
+    /* webpackChunkName: "lazyDigestPostContent" */ '@dailydotdev/shared/src/components/post/digest/DigestPostContent'
+  ).then((module) => module.DigestPostContent),
+);
+
+export interface Props extends DynamicSeoProps {
+  id: string;
+  initialData?: PostData;
+  topComments?: Comment[];
+  error?: ApiError;
+}
+
+type PostContentComponent = ComponentType<PostContentProps>;
+
+const CONTENT_MAP: Record<PostType, ComponentType<PostContentProps>> = {
+  article: PostContent as PostContentComponent,
+  share: SquadPostContent,
+  welcome: SquadPostContent,
+  freeform: SquadPostContent,
+  [PostType.VideoYouTube]: PostContent as PostContentComponent,
+  collection: CollectionPostContent,
+  [PostType.Brief]: BriefPostContent as PostContentComponent,
+  [PostType.Poll]: PollPostContent,
+  [PostType.SocialTwitter]: SocialTwitterPostContent as PostContentComponent,
+  [PostType.Digest]: DigestPostContent,
+};
+
+export interface PostParams extends ParsedUrlQuery {
+  id: string;
+}
+
+const THIN_NOINDEX_POST_TYPES = [PostType.Brief, PostType.SocialTwitter];
+
+export const seoTitle = (post: Post): string | undefined => {
+  if (post?.title) {
+    return post.title;
+  }
+
+  if (post?.sharedPost?.title) {
+    return post.sharedPost.title;
+  }
+
+  const sourceName = isSourceUserSource(post?.source)
+    ? `by ${post?.author?.username}`
+    : `at ${post?.source?.name}`;
+  return `Shared post ${sourceName}`;
+};
+
+export const shouldNoindexPost = (post: Post): boolean => {
+  const hasLowReputationAuthor =
+    typeof post?.author?.reputation === 'number' &&
+    post.author.reputation <= 10;
+
+  if (hasLowReputationAuthor) {
+    return true;
+  }
+
+  return THIN_NOINDEX_POST_TYPES.includes(post.type);
+};
+
+export const PostPage = ({
+  id,
+  initialData,
+  topComments,
+  error,
+}: Props): ReactElement => {
+  useJoinReferral();
+  const { logEvent } = useLogContext();
+  const [position, setPosition] =
+    useState<CSSProperties['position']>('relative');
+  const router = useRouter();
+  const isFallback = false;
+  const { shouldShowAuthBanner } = useOnboardingActions();
+  const isLaptop = useViewSize(ViewSize.Laptop);
+  const { value: isPostSignupWidget } = useConditionalFeature({
+    feature: featurePostSignupWidget,
+    shouldEvaluate: shouldShowAuthBanner,
+  });
+  const { post, isError, isLoading } = usePostById({
+    id,
+    options: {
+      initialData,
+      retry: false,
+    },
+  });
+  const featureTheme = useFeatureTheme();
+  const containerClass = classNames(
+    'mb-16 min-h-page max-w-[69.25rem] tablet:mb-8 laptop:mb-0 laptop:pb-6 laptopL:pb-0',
+    [
+      PostType.Share,
+      PostType.Welcome,
+      PostType.Freeform,
+      PostType.SocialTwitter,
+    ].includes(post?.type),
+    featureTheme && 'bg-transparent',
+  );
+  useSharedByToast();
+
+  useScrollTopOffset(() => globalThis.window, {
+    onOverOffset: () => position !== 'fixed' && setPosition('fixed'),
+    onUnderOffset: () => position !== 'relative' && setPosition('relative'),
+    offset: SCROLL_OFFSET,
+    scrollProperty: 'scrollY',
+  });
+
+  const onScroll = useCallback(() => {
+    logEvent({
+      event_name: LogEvent.PageScroll,
+      target_type: TargetType.Post,
+      target_id: id,
+      extra: JSON.stringify({
+        scrollTop: window.scrollY,
+      }),
+    });
+  }, [logEvent, id]);
+  const [debouncedOnScroll] = useDebounceFn(onScroll, 100);
+  useEventListener(globalThis?.window, 'scroll', debouncedOnScroll);
+
+  const privateSourceJoin = usePrivateSourceJoin({ postId: id });
+
+  const { usePostReferrer } = usePostReferrerContext() as {
+    usePostReferrer: (props: { post?: Post }) => void;
+  };
+
+  usePostReferrer({ post });
+
+  if (isLoading || privateSourceJoin.isActive) {
+    return (
+      <>
+        <PostSEOSchema post={post} topComments={topComments} />
+        <PostLoadingSkeleton className={containerClass} type={post?.type} />
+      </>
+    );
+  }
+
+  const Content = CONTENT_MAP[post?.type];
+
+  if (!Content || isError) {
+    if (error === ApiError.Forbidden) {
+      return <Unauthorized />;
+    }
+    return <Custom404 />;
+  }
+
+  return (
+    <ActivePostContextProvider post={post}>
+      <LogExtraContextProvider
+        selector={() => {
+          return {
+            referrer_target_id: post?.id,
+            referrer_target_type: post?.id ? TargetType.Post : undefined,
+          };
+        }}
+      >
+        <FooterNavBarLayout post={post}>
+          <Head>
+            <link rel="preload" as="image" href={post?.image} />
+          </Head>
+          <PostSEOSchema post={post} topComments={topComments} />
+          <Content
+            position={position}
+            isPostPage
+            post={post}
+            isFallback={isFallback}
+            backToSquad={!!router?.query?.squad}
+            shouldOnboardAuthor={!!router.query?.author}
+            origin={Origin.ArticlePage}
+            isBannerVisible={shouldShowAuthBanner && !isLaptop}
+            className={{
+              container: containerClass,
+              fixedNavigation: { container: 'flex laptop:hidden' },
+              navigation: {
+                container: 'flex tablet:hidden',
+                actions: 'flex-1 justify-between',
+              },
+            }}
+          />
+          {shouldShowAuthBanner && isLaptop && (
+            <PostAuthBanner compact={isPostSignupWidget} />
+          )}
+        </FooterNavBarLayout>
+      </LogExtraContextProvider>
+    </ActivePostContextProvider>
+  );
+};
+
+PostPage.getLayout = getLayout;
+PostPage.layoutProps = {
+  screenCentered: false,
+  customBanner: <CustomAuthBanner />,
+};
+
+export default PostPage;
+
+export async function getStaticPaths(): Promise<GetStaticPathsResult> {
+  return { paths: [], fallback: 'blocking' };
+}
+
+export async function getStaticProps({
+  params,
+}: GetStaticPropsContext<PostParams>): Promise<GetStaticPropsResult<Props>> {
+  if (!params?.id) {
+    return {
+      notFound: true,
+      revalidate: 60,
+    };
+  }
+
+  const { id } = params;
+  try {
+    // Fetch post data and top comments in parallel
+    const [initialData, commentsData] = await Promise.all([
+      gqlClient.request<PostData>(POST_BY_ID_STATIC_FIELDS_QUERY, { id }),
+      gqlClient
+        .request<TopCommentsData>(TOP_COMMENTS_QUERY, { postId: id, first: 5 })
+        .catch(() => ({ topComments: [] })), // Gracefully handle comment fetch errors
+    ]);
+
+    const post = initialData.post as Post;
+    const topComments = commentsData.topComments || [];
+    const pageSeoTitles = getPageSeoTitles(seoTitle(post) ?? '');
+    const seo: NextSeoProps = {
+      canonical: post?.slug ? `${webappUrl}posts/${post.slug}` : undefined,
+      title: pageSeoTitles.title,
+      description: getSeoDescription(post),
+      noindex: shouldNoindexPost(post),
+      openGraph: {
+        ...pageSeoTitles.openGraph,
+        images: [
+          {
+            url: `https://og.daily.dev/api/posts/${post?.id}`,
+            width: 1200,
+            height: 630,
+            alt: post?.title || 'Post cover image',
+          },
+        ],
+        article: {
+          publishedTime: post?.createdAt,
+          modifiedTime: post?.updatedAt,
+          tags: post?.tags,
+          authors: post?.author?.permalink ? [post.author.permalink] : [],
+        },
+        locale: post?.language || 'en',
+      },
+      additionalMetaTags: [
+        {
+          name: 'robots',
+          content: 'max-image-preview:large',
+        },
+      ],
+    };
+
+    return {
+      props: {
+        id: initialData.post.id,
+        initialData,
+        topComments,
+        seo,
+      },
+      revalidate: 60,
+    };
+  } catch (err) {
+    const clientError = err as ClientError;
+    const responseErrors = clientError?.response?.errors;
+    const errorCode = responseErrors?.[0]?.extensions?.code;
+    const errors = Object.values(ApiError);
+    if (errors.includes(errorCode)) {
+      // Return proper 404 for not found posts (better for SEO/crawl budget)
+      if (errorCode === ApiError.NotFound) {
+        return {
+          notFound: true,
+        };
+      }
+
+      const { postId } = responseErrors?.[0]?.extensions ?? {};
+
+      return {
+        props: { id: postId || id, error: errorCode },
+        revalidate: 60,
+      };
+    }
+    throw err;
+  }
+}
